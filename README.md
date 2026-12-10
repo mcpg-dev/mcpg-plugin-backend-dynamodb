@@ -204,7 +204,7 @@ discriminator. The backend config fields are flattened next to `id` / `kind`;
             input_transform: "${arguments}"
           - id: summarize
             kind: transform
-            expression: "{ 'order': steps.fetch.response }"
+            expression: "{ 'order': steps.fetch.output.item }"
 ```
 
 ### As a resource
