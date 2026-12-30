@@ -69,18 +69,49 @@ pub fn evaluate_params(
     for p in params {
         let mut ctx = CelContext::default();
         ctx.add_variable("arguments", args_cel.clone())
-            .map_err(|e| format!("params[{}]: bind arguments: {e}", p.placeholder))?;
+            .map_err(|_| format!("params[{}]: the arguments cannot be read", p.placeholder))?;
         let value = p.program.execute(&ctx).map_err(|e| {
-            format!(
-                "params[{}] failed: {e} (source: {})",
-                p.placeholder, p.source
-            )
+            let reason = failure_reason(&e, &p.source, arguments);
+            format!("params[{}]: {reason}", p.placeholder)
         })?;
         let av =
             cel_to_attribute_value(value).map_err(|e| format!("params[{}]: {e}", p.placeholder))?;
         out.insert(p.placeholder.clone(), av);
     }
     Ok(out)
+}
+
+/// Why an expression failed, in words for the caller of a tool: never its
+/// source, a value, or the text of the CEL library, which quotes values.
+fn failure_reason(error: &cel::ExecutionError, source: &str, arguments: &Value) -> String {
+    use cel::ExecutionError as E;
+    match error {
+        E::NoSuchKey(name) if arguments.get(name.as_str()).is_none() && reads(source, name) => {
+            format!("the argument '{name}' is missing")
+        }
+        E::NoSuchKey(_) => "a value that it reads is missing".to_owned(),
+        E::UnexpectedType { .. }
+        | E::UnsupportedTargetType { .. }
+        | E::NotSupportedAsMethod { .. }
+        | E::NoSuchOverload
+        | E::ValuesNotComparable(..)
+        | E::UnsupportedBinaryOperator(..) => {
+            "it does not accept the type of an argument or another value".to_owned()
+        }
+        _ => "it has no result for this call".to_owned(),
+    }
+}
+
+/// Whether `source` reads the argument as a plain `arguments.<name>`.
+fn reads(source: &str, name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let plain = format!("arguments.{name}");
+    name.chars().all(part)
+        && (1..=64).contains(&name.len())
+        && source.match_indices(&plain).any(|(at, _)| {
+            !source[..at].ends_with(|c| part(c) || c == '.')
+                && !source[at + plain.len()..].starts_with(part)
+        })
 }
 
 /// Lower one CEL value to a scalar DynamoDB [`AttributeValue`]. Scalars only —
@@ -108,9 +139,7 @@ pub fn cel_to_attribute_value(value: CelValue) -> Result<AttributeValue, String>
         | CelValue::Timestamp(_) => {
             Err("only scalar values (string/number/bool/null) can be bound as ExpressionAttributeValues".into())
         }
-        other => Err(format!(
-            "unsupported CEL value `{other:?}` cannot be bound as an ExpressionAttributeValue"
-        )),
+        _ => Err("its result cannot be bound as an ExpressionAttributeValue".into()),
     }
 }
 
@@ -276,13 +305,25 @@ mod tests {
     }
 
     #[test]
-    fn runtime_failure_reports_source() {
-        let compiled = compile_params(&params(&[(":x", "arguments.missing.deeply")])).unwrap();
-        let err = evaluate_params(&compiled, &json!({})).unwrap_err();
-        assert!(
-            err.contains("params[:x]") && err.contains("arguments.missing"),
-            "{err}"
-        );
+    fn a_failure_names_the_argument_and_not_the_source() {
+        for (source, want) in [
+            (
+                "'in-the-source' + arguments.missing.deeply",
+                "params[:x]: the argument 'missing' is missing",
+            ),
+            (
+                "'in-the-source' + arguments.n",
+                "params[:x]: it does not accept the type of an argument or another value",
+            ),
+            (
+                "arguments['in-the-source']",
+                "params[:x]: a value that it reads is missing",
+            ),
+        ] {
+            let compiled = compile_params(&params(&[(":x", source)])).unwrap();
+            let err = evaluate_params(&compiled, &json!({"n": 1})).unwrap_err();
+            assert_eq!(err, want, "{source}");
+        }
     }
 
     #[test]

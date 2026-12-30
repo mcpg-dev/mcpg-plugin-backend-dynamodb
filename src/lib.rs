@@ -474,6 +474,7 @@ impl BackendPlugin for DynamodbBackendPlugin {
         let bound_params = match evaluate_params(&profile.compiled_params, &args) {
             Ok(map) => map,
             Err(e) => {
+                tracing::warn!(profile = profile_name, error = %e, "an expression of the configuration failed");
                 let message = format!("evaluating params: {e}");
                 self.emit_host_observability(
                     profile_name,
